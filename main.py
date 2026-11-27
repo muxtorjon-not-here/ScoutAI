@@ -20,8 +20,8 @@ import web_api
 import web_sources
 from ai_evaluator import evaluate_message, generate_insights, passes_prefilter, triage_listings
 from dedupe import extract_urls, find_duplicate
-from utils import (days_until, parse_channels, parse_deadline_date, parse_insights,
-                   source_label, source_url, split_source)
+from utils import (days_until, normalize_channel, parse_channels, parse_deadline_date,
+                   parse_insights, source_label, source_url, split_source)
 from config import (ADMIN_USER_ID, API_HASH, API_ID, BASE_DIR, BOT_SESSION,
                     BOT_TOKEN, USER_SESSION, WEB_HOST, WEB_PASSWORD)
 
@@ -118,6 +118,7 @@ HELP_TEXT = (
     "/set_profile <new text> - replace your filtering profile\n"
     "/catchup - rescan the last 10 posts of every channel\n"
     "/web - opportunity websites being scanned (/web_off, /web_on, /web_add <rss url>, /web_scan)\n"
+    "/hide <source> - hide everything from a channel or website, e.g. /hide devpost (/unhide, /hidden)\n"
     "/calendar - sync Planned/Working opportunities to Google Calendar\n\n"
     "Every opportunity card has buttons: set its status, edit its deadline, open the post.\n"
     "Command messages and short replies delete themselves after a few seconds."
@@ -256,12 +257,13 @@ def list_line(item: dict, with_status: bool) -> str:
 async def render_board(view: str) -> tuple[str, list[list]]:
     today = datetime.now().date().isoformat()
     since = (datetime.now(timezone.utc) - timedelta(days=UNDATED_LIST_DAYS)).isoformat()
-    active = await db.get_active_opportunities(today, since)
-    counts = await db.count_by_status()
+    hidden = await db.get_hidden_sources()
+    active = await db.get_active_opportunities(today, since, hidden)
+    counts = await db.count_by_status(hidden)
     if view == "ACTIVE":
         items = active
     else:
-        items = await db.get_opportunities_by_status(view)
+        items = await db.get_opportunities_by_status(view, hidden=hidden)
 
     shown, text = [], f"<b>{VIEW_TITLES[view]}</b> ({len(items)})\n\n"
     for item in items[:BOARD_MAX_ITEMS]:
@@ -349,8 +351,11 @@ def format_digest_item(item: dict) -> str:
 async def send_digest() -> int:
     items = await db.get_unsent_digest()
     await db.set_meta("last_digest_at", datetime.now(timezone.utc).isoformat())
-    expired = [i["id"] for i in items if (days_until(i["deadline_date"]) or 0) < 0]
-    await db.mark_digest_sent(expired)  # deadline passed while waiting: no use any more
+    hidden = set(await db.get_hidden_sources())
+    expired = [i["id"] for i in items if (days_until(i["deadline_date"]) or 0) < 0
+               or i["channel_source"] in hidden]
+    # deadline passed while waiting, or the source is hidden: marked as handled, never sent
+    await db.mark_digest_sent(expired)
     live = [i for i in items if i["id"] not in expired]
     if not live:
         return 0
@@ -453,7 +458,9 @@ async def process_text(channel: str, text: str, link: str, own_url: str = "") ->
     )
     if not opp_id:
         return True
-    if immediate:
+    if immediate and channel in await db.get_hidden_sources():
+        log.info("saved without alert (hidden source %s): %s", channel, ev.title)
+    elif immediate:
         try:
             item = await db.get_opportunity_by_id(opp_id)
             await send_card(item, alert_header(item))
@@ -784,6 +791,28 @@ async def handle_command(cmd: str, arg: str) -> None:
         else:
             await say("Only sites you added yourself can be removed; use /web_off to pause built-in ones.", ERROR_TTL)
 
+    elif cmd in ("hide", "unhide"):
+        hide = cmd == "hide"
+        if not arg.strip():
+            await say(f"Usage: /{cmd} <source>, e.g. /{cmd} devpost or /{cmd} @channel. "
+                      "See /hidden for what is hidden.", ERROR_TTL)
+            return
+        key, error = await resolve_source(arg, (await db.get_hidden_sources()) if not hide else None)
+        if error:
+            await say(error, ERROR_TTL)
+            return
+        await db.set_source_hidden(key, hide)
+        await say(f"🙈 Hidden: {lbl(key)}. Its opportunities stay saved but no longer show up "
+                  f"or alert you. /unhide to bring them back." if hide else f"👁 Showing again: {lbl(key)}")
+
+    elif cmd == "hidden":
+        hidden = await db.get_hidden_sources()
+        await say(
+            "Hidden sources:\n" + "\n".join(f"• {lbl(k)} ({k})" for k in hidden) + "\n\n/unhide <source> to show one again"
+            if hidden else "No hidden sources. Use /hide <source> to hide one, e.g. /hide devpost",
+            INFO_TTL,
+        )
+
     elif cmd == "web_scan":
         await say("🌐 Scanning opportunity websites… (can take a few minutes)", 10)
         count = await run_web_scan()
@@ -811,6 +840,29 @@ async def handle_command(cmd: str, arg: str) -> None:
 
     else:
         await say("Unknown command. Send /help for the list.")
+
+
+async def resolve_source(arg: str, among: list[str] | None = None) -> tuple[str, str]:
+    """Turns what the user typed ('devpost', 'ctftime.org', '@channel', a t.me link, a source
+    key) into a source key. Looks in `among` when given, else in every known source.
+    Returns (key, '') or ('', error message)."""
+    if among is None:
+        known = set(await db.get_source_counts()) | set(await db.get_active_channels())
+        known |= {f"web:{s['id']}" for s in await db.get_web_sources()}
+    else:
+        known = set(among)
+    text = arg.strip()
+    low = text.lower()
+    for key in (text, low, f"web:{low}", f"web:{low.removeprefix('www.')}", normalize_channel(text)):
+        if key and key in known:
+            return key, ""
+    titles = await db.get_channel_titles()
+    matches = [k for k in known if low in k.lower() or low in source_label(k, titles).lower()]
+    if len(matches) == 1:
+        return matches[0], ""
+    if matches:
+        return "", "Several sources match: " + ", ".join(sorted(matches)[:10]) + ". Be more specific."
+    return "", f"No source matches '{text}'." + (" See /hidden." if among is not None else " See /channels and /web.")
 
 
 def at_list(names: list[str]) -> str:

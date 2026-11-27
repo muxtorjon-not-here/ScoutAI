@@ -104,6 +104,7 @@ Open your bot and send `/help`. The commands:
 | `/digest` | Send the saved score 5 to 7 opportunities now |
 | `/catchup` | Rescan the last 10 posts of every channel |
 | `/web`, `/web_add <feed>`, `/web_scan` | Opportunity websites (see below) |
+| `/hide devpost`, `/unhide devpost`, `/hidden` | Hide everything from one channel or website (see below) |
 | `/calendar` | Sync Planned/Working opportunities to Google Calendar |
 | `/profile` | Show what you told the AI about yourself |
 | `/set_profile new text` | Rewrite your profile |
@@ -134,6 +135,15 @@ Besides Telegram, ScoutAI reads a list of well-known opportunity websites every 
 - `/web` lists the sites and how many opportunities each has produced. `/web_off <id>` and `/web_on <id>` pause or resume one.
 - `/web_add https://site.com/feed` adds any site that has an RSS or Atom feed. `/web_scan` scans right now.
 - The dashboard's Channels tab has the same list with switches.
+
+### Hiding a source
+
+If one channel or website floods you with things you don't care about (lots of Devpost hackathons or CTFtime competitions, say), hide it. Its opportunities stay saved but disappear from the dashboard, the phone app, `/board` and the other lists, and it no longer sends alerts or digest entries. Unhide it and everything it found comes back.
+
+- **Dashboard:** click the 👁‍🗨 icon next to the source name on any card, or open **Sources** under the type chips and click a source. Hidden sources stay listed there, struck through; click one to show it again.
+- **Telegram:** `/hide devpost`, `/hide ctftime`, `/hide @channel` (a part of the name is enough when it is unique), `/unhide devpost`, and `/hidden` to see the list.
+
+Hiding is different from pausing a website with `/web_off`: a paused website is not scanned at all, so it costs no AI calls, while a hidden one is still scanned and its finds are kept for later.
 
 ### The same opportunity from many sources
 

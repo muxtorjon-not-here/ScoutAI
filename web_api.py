@@ -179,17 +179,22 @@ async def _require(opp_id: int) -> dict:
 
 
 @app.get("/api/opportunities")
-async def list_opportunities(status: Optional[str] = None, min_score: int = 1):
+async def list_opportunities(status: Optional[str] = None, min_score: int = 1, include_hidden: bool = False):
+    """Opportunities from hidden sources are left out unless `include_hidden` is set (the
+    dashboard sets it so it can offer to show them again); `hidden_sources` lists those keys."""
     if status and status not in db.VALID_STATUSES:
         raise HTTPException(400, f"status must be one of {', '.join(db.VALID_STATUSES)}")
     titles = await db.get_channel_titles()
+    hidden = await db.get_hidden_sources()
     items = await db.get_all_opportunities(status, min_score)
+    if not include_hidden:
+        items = [i for i in items if i["channel_source"] not in hidden]
     for item in items:
         _present(item)
         if item["channel_source"] != "manual":
             item["source_label"] = source_label(item["channel_source"], titles)
             item["source_url"] = source_url(item["channel_source"])
-    return {"opportunities": items, "stats": await db.get_stats()}
+    return {"opportunities": items, "stats": await db.get_stats(hidden), "hidden_sources": hidden}
 
 
 @app.post("/api/opportunities", status_code=201)
@@ -309,6 +314,36 @@ async def remove_web_source(source_id: str):
     if not await db.remove_custom_web_source(source_id):
         raise HTTPException(404, "Only websites you added yourself can be removed")
     return {"removed": source_id}
+
+
+# ---------- hidden sources ----------
+
+class HiddenIn(BaseModel):
+    source: str = Field(min_length=1, max_length=300)
+    hidden: bool
+
+
+@app.get("/api/sources")
+async def list_sources():
+    """Every source that produced an opportunity, with its count and whether it is hidden."""
+    titles = await db.get_channel_titles()
+    hidden = set(await db.get_hidden_sources())
+    counts = await db.get_source_counts()
+    keys = sorted(set(counts) | hidden, key=lambda k: -counts.get(k, 0))
+    return {"sources": [
+        {"key": k, "label": source_label(k, titles), "url": source_url(k),
+         "count": counts.get(k, 0), "hidden": k in hidden}
+        for k in keys
+    ]}
+
+
+@app.put("/api/sources/hidden")
+async def set_source_hidden(body: HiddenIn):
+    """Hides (or shows again) everything from one source. Nothing is deleted."""
+    key = body.source.strip()
+    if key == "manual":
+        raise HTTPException(400, "Manual opportunities can't be hidden by source")
+    return {"hidden_sources": await db.set_source_hidden(key, body.hidden)}
 
 
 # ---------- scan ----------

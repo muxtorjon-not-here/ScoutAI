@@ -1,7 +1,7 @@
 import asyncio
 import json
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Iterable, Optional
 
 import aiosqlite
 
@@ -475,9 +475,20 @@ async def update_opportunity_deadline(
 _ORDER = "ORDER BY deadline_date IS NULL, deadline_date ASC, score DESC, id DESC"
 
 
-async def get_opportunities_by_status(status: str, limit: Optional[int] = None) -> list[dict]:
-    sql = f"SELECT * FROM seen_opportunities WHERE status = ? AND notified_in_digest = 1 {_ORDER}"
-    params: list = [status]
+def _not_hidden(hidden: Iterable[str]) -> tuple[str, list]:
+    """SQL fragment that leaves out opportunities from hidden sources."""
+    hidden = list(hidden)
+    if not hidden:
+        return "", []
+    return f" AND channel_source NOT IN ({','.join('?' * len(hidden))})", hidden
+
+
+async def get_opportunities_by_status(
+    status: str, limit: Optional[int] = None, hidden: Iterable[str] = ()
+) -> list[dict]:
+    skip, skip_params = _not_hidden(hidden)
+    sql = f"SELECT * FROM seen_opportunities WHERE status = ? AND notified_in_digest = 1{skip} {_ORDER}"
+    params: list = [status, *skip_params]
     if limit:
         sql += " LIMIT ?"
         params.append(limit)
@@ -487,27 +498,31 @@ async def get_opportunities_by_status(status: str, limit: Optional[int] = None) 
             return [dict(row) for row in await cur.fetchall()]
 
 
-async def get_active_opportunities(today: str, undated_since: str) -> list[dict]:
+async def get_active_opportunities(
+    today: str, undated_since: str, hidden: Iterable[str] = ()
+) -> list[dict]:
     """Delivered opportunities still worth attention: not finished/dismissed and the deadline
     hasn't passed (or there is no known deadline and it arrived recently / was added manually)."""
     marks = ",".join("?" * len(OPEN_STATUSES))
+    skip, skip_params = _not_hidden(hidden)
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
         async with db.execute(
             f"SELECT * FROM seen_opportunities WHERE notified_in_digest = 1 "
             f"AND status IN ({marks}) AND ("
             f"deadline_date >= ? OR (deadline_date IS NULL AND (created_at >= ? "
-            f"OR channel_source = 'manual'))) {_ORDER}",
-            (*OPEN_STATUSES, today, undated_since),
+            f"OR channel_source = 'manual'))){skip} {_ORDER}",
+            (*OPEN_STATUSES, today, undated_since, *skip_params),
         ) as cur:
             return [dict(row) for row in await cur.fetchall()]
 
 
-async def count_by_status() -> dict[str, int]:
+async def count_by_status(hidden: Iterable[str] = ()) -> dict[str, int]:
+    skip, skip_params = _not_hidden(hidden)
     async with aiosqlite.connect(DB_PATH) as db:
         async with db.execute(
-            "SELECT status, COUNT(*) FROM seen_opportunities WHERE notified_in_digest = 1 "
-            "GROUP BY status"
+            f"SELECT status, COUNT(*) FROM seen_opportunities WHERE notified_in_digest = 1{skip} "
+            "GROUP BY status", skip_params
         ) as cur:
             return {row[0]: row[1] for row in await cur.fetchall()}
 
@@ -586,16 +601,18 @@ async def get_all_opportunities(status: Optional[str] = None, min_score: int = 1
             return [dict(row) for row in await cur.fetchall()]
 
 
-async def get_stats() -> dict[str, int]:
+async def get_stats(hidden: Iterable[str] = ()) -> dict[str, int]:
     marks = ",".join("?" * len(OPEN_STATUSES))
+    skip, skip_params = _not_hidden(hidden)
     async with aiosqlite.connect(DB_PATH) as db:
         async with db.execute(
-            "SELECT status, COUNT(*) FROM seen_opportunities GROUP BY status"
+            f"SELECT status, COUNT(*) FROM seen_opportunities WHERE 1 = 1{skip} GROUP BY status",
+            skip_params,
         ) as cur:
             by_status = {row[0]: row[1] for row in await cur.fetchall()}
         async with db.execute(
             f"SELECT COUNT(*) FROM seen_opportunities WHERE urgency = 'IMMEDIATE' "
-            f"AND status IN ({marks})", OPEN_STATUSES
+            f"AND status IN ({marks}){skip}", (*OPEN_STATUSES, *skip_params)
         ) as cur:
             (high,) = await cur.fetchone()
         async with db.execute("SELECT COUNT(*) FROM channels WHERE is_active = 1") as cur:
@@ -628,3 +645,32 @@ async def set_meta(key: str, value: str) -> None:
             (key, value),
         )
         await db.commit()
+
+
+# ---------- hidden sources ----------
+
+async def get_hidden_sources() -> list[str]:
+    """Source keys ('name', 'c/123/27', 'web:devpost.com') whose opportunities are kept in the
+    database but left out of the dashboard, the app, bot lists, alerts and the digest."""
+    try:
+        keys = json.loads(await get_meta("hidden_sources") or "[]")
+    except ValueError:
+        return []
+    return [k for k in keys if isinstance(k, str)]
+
+
+async def set_source_hidden(key: str, hidden: bool) -> list[str]:
+    keys = set(await get_hidden_sources())
+    (keys.add if hidden else keys.discard)(key)
+    await set_meta("hidden_sources", json.dumps(sorted(keys)))
+    return sorted(keys)
+
+
+async def get_source_counts() -> dict[str, int]:
+    """How many saved opportunities each source produced (manual items excluded)."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            "SELECT channel_source, COUNT(*) FROM seen_opportunities "
+            "WHERE channel_source IS NOT NULL AND channel_source != 'manual' GROUP BY channel_source"
+        ) as cur:
+            return {row[0]: row[1] for row in await cur.fetchall()}
