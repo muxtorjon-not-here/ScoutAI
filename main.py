@@ -12,6 +12,7 @@ from telethon.tl.functions.channels import JoinChannelRequest
 from telethon.tl.functions.messages import GetForumTopicsByIDRequest
 from telethon.tl.types import PeerChannel
 
+import httpx
 import uvicorn
 
 import calendar_sync
@@ -20,8 +21,8 @@ import web_api
 import web_sources
 from ai_evaluator import evaluate_message, generate_insights, passes_prefilter, triage_listings
 from dedupe import extract_urls, find_duplicate
-from utils import (days_until, normalize_channel, parse_channels, parse_deadline_date,
-                   parse_insights, source_label, source_url, split_source)
+from utils import (days_until, find_stated_deadline, normalize_channel, parse_channels,
+                   parse_deadline_date, parse_insights, source_label, source_url, split_source)
 from config import (ADMIN_USER_ID, API_HASH, API_ID, BASE_DIR, BOT_SESSION,
                     BOT_TOKEN, USER_SESSION, WEB_HOST, WEB_PASSWORD)
 
@@ -426,7 +427,10 @@ async def process_text(channel: str, text: str, link: str, own_url: str = "") ->
     if score < DIGEST_MIN_SCORE:
         return True
 
-    deadline_iso = ev.deadline_iso or parse_deadline_date(ev.deadline_or_date or "") or ""
+    deadline_text = ev.deadline_or_date
+    deadline_iso = ev.deadline_iso or parse_deadline_date(deadline_text or "") or ""
+    if not deadline_iso and (stated := find_stated_deadline(text)):
+        deadline_text, deadline_iso = stated  # the AI missed a plainly labelled "Deadline: ..."
     days_left = days_until(deadline_iso)
     if days_left is not None and days_left < 0:
         log.info("skip %s (deadline %s already passed)", link, deadline_iso)
@@ -444,7 +448,7 @@ async def process_text(channel: str, text: str, link: str, own_url: str = "") ->
         title=ev.title or "Untitled opportunity",
         category=ev.category,
         channel_source=channel,
-        deadline=ev.deadline_or_date,
+        deadline=deadline_text,
         deadline_date=deadline_iso,
         score=score,
         urgency="IMMEDIATE" if immediate else "DIGEST",
@@ -602,7 +606,33 @@ async def run_web_scan() -> int:
         return stats["evaluated"]
 
 
+async def web_deadline_backfill() -> int:
+    """Opportunities from websites saved before article pages were read often have no deadline,
+    because the feed only had a teaser. Reads each one's page once and fills in the deadline it
+    states (no AI calls). Returns how many were filled."""
+    if await db.get_meta("web_deadline_backfill") == "1":
+        return 0
+    filled = 0
+    async with httpx.AsyncClient() as client:
+        for item in await db.get_undated_web_opportunities():
+            article = await web_sources.fetch_article(client, item["post_link"])
+            stated = find_stated_deadline(article) if article else None
+            if stated:
+                await db.update_opportunity_deadline(item["id"], stated[0], stated[1])
+                log.info("deadline from page for #%s %s: %s", item["id"], item["title"], stated[0])
+                filled += 1
+            await asyncio.sleep(1)  # be gentle with the sites
+    await db.set_meta("web_deadline_backfill", "1")
+    log.info("website deadline backfill: %s filled", filled)
+    return filled
+
+
 async def web_scan_loop() -> None:
+    await asyncio.sleep(30)
+    try:
+        await web_deadline_backfill()
+    except Exception:
+        log.exception("website deadline backfill failed")
     await asyncio.sleep(90)  # let the Telegram catch-up go first
     while True:
         await run_web_scan()

@@ -95,8 +95,9 @@ _MONTHS = {
 _MONTH = r"(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*"
 _NUMERIC_RE = re.compile(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b")
 _DOTTED_RE = re.compile(r"\b(\d{1,2})[./](\d{1,2})[./](\d{4})\b")
-_DAY_MONTH_RE = re.compile(rf"\b(\d{{1,2}})\s*{_MONTH}\b(?:\s+(\d{{4}}))?")
-_MONTH_DAY_RE = re.compile(rf"\b{_MONTH}\s+(\d{{1,2}})\b(?!\s*:)(?:\s+(\d{{4}}))?")
+# the year may follow a comma: '27 November, 2026', '10 November,2026', 'November 27, 2026'
+_DAY_MONTH_RE = re.compile(rf"\b(\d{{1,2}})\s*{_MONTH}\b(?:\s*,?\s*(\d{{4}})\b)?")
+_MONTH_DAY_RE = re.compile(rf"\b{_MONTH}\s+(\d{{1,2}})\b(?!\s*:)(?:\s*,?\s*(\d{{4}})\b)?")
 _MONTH_YEAR_RE = re.compile(rf"\b{_MONTH}\s+(\d{{4}})\b")
 
 
@@ -112,6 +113,29 @@ def _roll_forward(month: int, day: int, today: date) -> date | None:
     if candidate and candidate < today:
         candidate = _safe_date(today.year + 1, month, day)
     return candidate
+
+
+_DEADLINE_LABEL_RE = re.compile(
+    r"(?i)\b(?:application\s+deadline|deadline(?:\s+to\s+apply)?|apply\s+(?:by|before)|closing\s+date"
+    r"|applications?\s+(?:close|closes|closing|due)(?:\s+on)?|last\s+date(?:\s+to\s+apply)?|due\s+date)"
+    r"\s*(?:is|:|-|–|—)?\s*(.{0,60})"
+)
+
+
+def find_stated_deadline(text: str) -> tuple[str, str] | None:
+    """Finds a deadline written out as a label, e.g. 'Deadline: 15th March 2027' or 'Apply by
+    Jan 10, 2027', which is how opportunity websites state it. Returns (readable date, ISO date)
+    for the first label followed by a date with a day in it, else None."""
+    for m in _DEADLINE_LABEL_RE.finditer(text or ""):
+        tail = m[1]
+        norm = re.sub(r"\b(\d{1,2})(?:st|nd|rd|th)\b", r"\1", tail.lower())
+        if not any(r.search(norm) for r in (_NUMERIC_RE, _DOTTED_RE, _DAY_MONTH_RE, _MONTH_DAY_RE)):
+            continue
+        iso = parse_deadline_date(tail)
+        if iso:
+            day = date.fromisoformat(iso)
+            return f"{day.day} {day:%B %Y}", iso
+    return None
 
 
 def parse_deadline_date(text: str) -> str | None:

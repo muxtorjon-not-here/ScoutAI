@@ -674,3 +674,17 @@ async def get_source_counts() -> dict[str, int]:
             "WHERE channel_source IS NOT NULL AND channel_source != 'manual' GROUP BY channel_source"
         ) as cur:
             return {row[0]: row[1] for row in await cur.fetchall()}
+
+
+async def get_undated_web_opportunities() -> list[dict]:
+    """Website opportunities without a known deadline that are still open (not finished or dismissed)."""
+    marks = ",".join("?" * len(OPEN_STATUSES))
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            f"SELECT id, title, post_link FROM seen_opportunities WHERE channel_source LIKE 'web:%' "
+            f"AND (deadline_date IS NULL OR deadline_date = '') AND status IN ({marks}) "
+            f"AND post_link LIKE 'http%' ORDER BY id DESC",
+            OPEN_STATUSES,
+        ) as cur:
+            return [dict(row) for row in await cur.fetchall()]

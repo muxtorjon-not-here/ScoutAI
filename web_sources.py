@@ -23,6 +23,7 @@ from bs4 import BeautifulSoup
 
 import database as db
 from dedupe import extract_urls, find_duplicate
+from utils import find_stated_deadline
 
 log = logging.getLogger("scoutai.web")
 
@@ -126,6 +127,47 @@ async def _get(client: httpx.AsyncClient, url: str, **kwargs) -> httpx.Response:
                             timeout=FETCH_TIMEOUT, **kwargs)
     resp.raise_for_status()
     return resp
+
+
+# Where WordPress-style sites keep the post body; tried in order, the whole page is the last resort
+ARTICLE_SELECTORS = (".entry-content", ".post-content", ".td-post-content", ".article-content",
+                     "article", "main", "body")
+MAX_ARTICLE = 20000
+
+
+def article_text(html: str) -> str:
+    """The readable body of an article page, without menus, sidebars, footers and scripts
+    (sidebars list other posts with their own deadlines, which would confuse the AI)."""
+    soup = BeautifulSoup(html or "", "html.parser")
+    for tag in soup(["script", "style", "noscript", "nav", "header", "footer", "aside", "form", "iframe"]):
+        tag.decompose()
+    for selector in ARTICLE_SELECTORS:
+        node = soup.select_one(selector)
+        if node:
+            text = re.sub(r"\s+", " ", node.get_text(" ", strip=True))
+            if len(text) > 200:
+                return text[:MAX_ARTICLE]
+    return ""
+
+
+async def fetch_article(client: httpx.AsyncClient, url: str) -> str:
+    """Article body of `url`, or '' when the page can't be read."""
+    try:
+        resp = await _get(client, url)
+    except Exception as exc:
+        log.info("could not open article %s: %r", url, exc)
+        return ""
+    return await asyncio.to_thread(article_text, resp.text)
+
+
+def with_article(title: str, feed_text: str, article: str, host: str) -> str:
+    """Text for the AI: the full article instead of the feed's short excerpt, with the deadline
+    the page states (if any) up front so the length cap can never cut it off."""
+    stated = find_stated_deadline(article)
+    lead = f"Application deadline stated on the page: {stated[0]}. " if stated else ""
+    if len(article) > len(feed_text):
+        return f"{title}. {lead}{_strip_own_links(article, host)}"[:MAX_TEXT]
+    return f"{lead}{feed_text}"[:MAX_TEXT]
 
 
 async def _fetch_devpost(client: httpx.AsyncClient, source_id: str, url: str) -> list[Listing]:
@@ -264,6 +306,16 @@ async def scan_web(process, triage, profile: str) -> dict:
         await asyncio.sleep(TRIAGE_PAUSE)  # stay under the AI provider's tokens-per-minute limit
     await db.mark_web_seen(rejected)
     stats["triaged_out"] = len(rejected)
+
+    # Feeds usually carry only a teaser; the deadline is on the article page itself.
+    # Devpost and Codeforces listings come from APIs that already include the dates.
+    kinds = {s["id"]: s["kind"] for s in sources}
+    async with httpx.AsyncClient() as client:
+        for l in kept[:MAX_EVAL_PER_CYCLE]:
+            if kinds.get(l.source_id) == "rss":
+                article = await fetch_article(client, l.link)
+                if article:
+                    l.text = with_article(l.title, l.text, article, source_id_for(l.link))
 
     for l in kept[:MAX_EVAL_PER_CYCLE]:
         if not await process(f"web:{l.source_id}", l.text, l.link, l.link):
