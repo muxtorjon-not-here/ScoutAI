@@ -431,7 +431,20 @@ function cardHTML(o) {
   </article>`;
 }
 
-const TABS = [...COLUMNS, { key: 'DISMISSED', title: '🗑️ Dismissed', icon: 'archive', tint: 'text-slate-400' }];
+const TABS = [
+  ...COLUMNS.slice(0, 3),
+  { key: 'NODATE', title: '⚪ No deadline', icon: 'calendar-off', tint: 'text-slate-400' },
+  ...COLUMNS.slice(3),
+  { key: 'DISMISSED', title: '🗑️ Dismissed', icon: 'archive', tint: 'text-slate-400' },
+];
+const TAB_LABEL = Object.fromEntries(TABS.map((t) => [t.key, t.title]));
+// Open items (Inbox, Planned, Working) with no usable deadline live in their own tab so they don't
+// fill the bottom of every status tab. Finished and dismissed items stay in their status tab.
+const hasNoDeadline = (o) => daysLeft(o.deadline_date) === null;
+function tabOf(o) {
+  if (o.status === 'FINISHED' || o.status === 'DISMISSED') return o.status;
+  return hasNoDeadline(o) ? 'NODATE' : o.status;
+}
 const SORTS = { deadline: 'Deadline: soonest first', score: 'Score: highest first', newest: 'Newest first' };
 const EMPTY_TEXT = {
   UNTRACKED: 'Inbox zero 🎉 — new finds from your channels land here.',
@@ -439,6 +452,7 @@ const EMPTY_TEXT = {
   WORKING: 'Nothing in progress. Tap 🛠️ Work when you start on something.',
   FINISHED: 'No finished opportunities yet.',
   DISMISSED: 'Nothing dismissed.',
+  NODATE: 'Every open opportunity has a deadline. Items without one show up here, and setting a deadline moves them back to their tab.',
 };
 
 // upcoming (soonest first) -> no date -> expired last
@@ -465,7 +479,7 @@ function groupOf(o) {
 
 function renderKanban() {
   const items = visible(true);
-  const counts = Object.fromEntries(TABS.map((t) => [t.key, items.filter((o) => o.status === t.key).length]));
+  const counts = Object.fromEntries(TABS.map((t) => [t.key, items.filter((o) => tabOf(o) === t.key).length]));
   const tabs = TABS.map((t) => {
     const on = state.tab === t.key;
     return `<button data-tab="${t.key}" class="inline-flex items-center gap-2 rounded-xl border px-3.5 py-2 text-sm font-medium transition ${on ? 'bg-indigo-500/20 border-indigo-400/50 text-indigo-100' : 'border-slate-800 bg-slate-900/60 text-slate-400 hover:text-slate-100 hover:border-slate-600'}">
@@ -475,13 +489,18 @@ function renderKanban() {
   const sortSel = `<select data-act="ksort" class="rounded-lg bg-slate-900/70 border border-slate-800 px-2.5 py-2 text-xs text-slate-300 focus:outline-none focus:border-indigo-500/60">
     ${Object.entries(SORTS).map(([k, v]) => `<option value="${k}" ${state.kSort === k ? 'selected' : ''}>${v}</option>`).join('')}</select>`;
 
-  const list = sortItems(items.filter((o) => o.status === state.tab));
+  if (!TAB_LABEL[state.tab]) state.tab = 'UNTRACKED';
+  const list = sortItems(items.filter((o) => tabOf(o) === state.tab));
+  // in the No deadline tab, deadline groups mean nothing, so group by status instead
+  const grouper = state.tab === 'NODATE'
+    ? (o) => [String(COLUMNS.findIndex((c) => c.key === o.status)), STATUS_LABEL[o.status]]
+    : groupOf;
   let body = '';
   if (!list.length) {
     body = `<div class="col-span-full rounded-2xl border border-dashed border-slate-800 text-center text-sm text-slate-500 py-16">${EMPTY_TEXT[state.tab]}</div>`;
-  } else if (state.kSort === 'deadline' && state.tab !== 'FINISHED' && state.tab !== 'DISMISSED') {
+  } else if (state.tab === 'NODATE' || (state.kSort === 'deadline' && state.tab !== 'FINISHED' && state.tab !== 'DISMISSED')) {
     const groups = {};
-    list.forEach((o) => { const [k, label] = groupOf(o); (groups[k] ||= { label, items: [] }).items.push(o); });
+    list.forEach((o) => { const [k, label] = grouper(o); (groups[k] ||= { label, items: [] }).items.push(o); });
     body = Object.keys(groups).sort().map((k) => `
       <div class="col-span-full flex items-center gap-3 pt-2 first:pt-0">
         <span class="text-sm font-semibold text-slate-300">${groups[k].label}</span>
@@ -644,13 +663,15 @@ async function mutate(fn) {
 async function setStatus(id, status, silent) {
   const o = find(id); if (!o) return;
   const prev = o.status;
+  const prevTab = tabOf(o);
   if (status === prev && TOGGLE_STATUSES.includes(status)) status = 'UNTRACKED';
   o.status = status; render();
+  const newTab = tabOf(o);
   try {
     await mutate(() => api(`/api/opportunities/${id}/status`, { method: 'PATCH', body: JSON.stringify({ status }) }));
     state.hash = '';
     await refresh();
-    if (!silent && state.view === 'kanban' && status !== prev) {
+    if (!silent && state.view === 'kanban' && status !== prev && newTab !== prevTab) {
       // the card just left this tab, so say where it went and offer a way back
       const where = status === 'DISMISSED' ? 'Dismissed' : `Moved to ${STATUS_LABEL[status]}`;
       toast(where, 'info', { label: 'Undo', fn: () => setStatus(id, prev, true) });
@@ -692,9 +713,13 @@ async function saveDeadline(id) {
   const value = ($('dl-input')?.value || '').trim();
   try {
     const updated = await mutate(() => api(`/api/opportunities/${id}/deadline`, { method: 'PATCH', body: JSON.stringify({ deadline: value }) }));
-    Object.assign(find(id), updated);
+    const o = find(id);
+    const prevTab = tabOf(o);
+    Object.assign(o, updated);
     state.editing = null; state.hash = '';
-    render(); toast('Deadline saved');
+    render();
+    const newTab = tabOf(o);
+    toast(state.view === 'kanban' && newTab !== prevTab ? `Deadline saved, moved to ${TAB_LABEL[newTab]}` : 'Deadline saved');
     refresh();
   } catch (e) { toast(e.message, 'error'); }
 }
@@ -837,7 +862,7 @@ document.addEventListener('keydown', (e) => {
   if (typing) return;
   if (e.key === '/') { e.preventDefault(); $('search').focus(); }
   if (e.key === 'n') { e.preventDefault(); openModal(); }
-  const tab = TABS[Number(e.key) - 1];  // 1-5 jump between board tabs
+  const tab = TABS[Number(e.key) - 1];  // 1-6 jump between board tabs
   if (tab && state.view === 'kanban') { state.tab = tab.key; savePref('tab', tab.key); render(); }
 });
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh().catch(() => {}); });
